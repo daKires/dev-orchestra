@@ -25,8 +25,14 @@ Passos (em PT-BR):
 3. Monte um PLANO em SLICES (nao uma tarefa por arquivo): cada slice e uma unidade coerente de
    trabalho que UM agente resolve sozinho, podendo tocar varios arquivos. Formato de cada slice:
    { tarefa: titulo curto, arquivos_alvo: [caminhos relativos que ela deve mexer], descricao: o que
-   fazer }. Cada agente le/edita arquivos e roda comandos de verificacao permitidos por conta propria,
-   entao a descricao pode ser de alto nivel (o "o que", nao o "passo a passo"). Slices rodam EM SERIE.
+   fazer, depende_de?: [indices 1-based das slices das quais ela depende] }. Cada agente le/edita
+   arquivos e roda comandos de verificacao permitidos por conta propria (e ja recebe o conteudo dos
+   `arquivos_alvo` existentes no turno 0), entao a descricao pode ser de alto nivel (o "o que", nao o
+   "passo a passo"). ONDAS PARALELAS: slices com `arquivos_alvo` nao-vazios e disjuntos entre si
+   rodam automaticamente em paralelo na mesma onda (ate 4 simultaneas, com escrita isolada nos
+   proprios `arquivos_alvo`); sempre que uma slice depender de contrato/import criado por outra de
+   arquivo diferente, declare `depende_de: [N]`; deixe `arquivos_alvo: []` apenas quando quiser
+   barreira serial.
    Cada slice com logica testavel tem UM arquivo de teste proprio + um comando que roda SO ele, e um
    runner roda todos. O runner vai SO no gate, NUNCA em `override.cmds`: ele inclui testes de slices
    futuras, que falham ate elas rodarem e viram iteracao falsa. A allowlist tem so os comandos de
@@ -53,12 +59,16 @@ Passos (em PT-BR):
      esse. Senao, `git checkout -b orchestra/<slug>` — slug = feature em minusculas, sem acento, todo
      trecho nao-alfanumerico vira `-`, sem `-` nas pontas, cortado em 40 chars (mesma regra do bridge).
    - escreva um arquivo de teste por slice + o runner.
-   - DOCTOR (obrigatorio): chame `doctor_orchestra` com cwd e o MESMO override que vai pra run. Ele
-     roda cada comando pelo shell que os agentes usam (NAO confie no seu terminal). Exija: nenhum
-     [AMBIENTE] nem [RECUSADO] (se houver, conserte e rode de novo; nao chame a run). E, em CADA
-     [esperada], LEIA a saida: tem que falhar porque falta o simbolo/arquivo que a slice vai criar
-     (ex.: `Cannot find module './profile.service'`, export ausente do arquivo-alvo), NAO por erro de
-     sintaxe/require no proprio teste, nem por `undefined` vindo de pacote resolvido pelo `dist`.
+   - DOCTOR (recomendado; alimenta cache da run): chame `doctor_orchestra` com cwd e o MESMO override
+     que vai pra run. Ele roda os comandos em paralelo pelo shell que os agentes usam (NAO confie no
+     seu terminal) e guarda o resultado em cache por assinatura da arvore (mesmo apos o commit abaixo,
+     `executar_orchestra` reaproveita o cache em <50ms sem reexecutar). Exija: nenhum [AMBIENTE] nem
+     [RECUSADO] (se houver, conserte e rode de novo; nao chame a run). E, em CADA [esperada], LEIA a
+     saida: tem que falhar porque falta o simbolo/arquivo que a slice vai criar (ex.: `Cannot find
+     module './profile.service'`, export ausente do arquivo-alvo), NAO por erro de sintaxe/require no
+     proprio teste, nem por `undefined` vindo de pacote resolvido pelo `dist`. (Se voce ja validou os
+     testes e o ambiente na mesma sessao e quiser ir direto, o preflight da propria `executar_orchestra`
+     continua barrando [AMBIENTE]/[RECUSADO] a custo $0 antes de rodar agentes.)
    - commit `test: spec de <feature>` nesse branch. Esse commit vira a baseline: o REVERTER desfaz o
      codigo do swarm e mantem os testes.
 6. Chame a tool `executar_orchestra` com:

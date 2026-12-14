@@ -3,8 +3,10 @@
 import { mensagem as mensagemReal, CanceladoError, PROVEDOR_ID, type MensagemFn, type Ferramenta, type Msg } from "./deepseek.js";
 import { type Evento, type Emitir } from "./ui.js";
 import { execFile, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
 import { promises as fs, appendFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 const pexec = promisify(execFile); // git
@@ -12,6 +14,28 @@ const MAX_TURNS = Number(process.env.DEV_ORCHESTRA_MAX_TURNS || "25");
 const CMD_TIMEOUT = Number(process.env.DEV_ORCHESTRA_CMD_TIMEOUT_MS || "120000");
 // O GATE tem timeout proprio (suite de teste pode passar de 2 min): separado do CMD_TIMEOUT dos agentes.
 export const GATE_TIMEOUT = Number(process.env.DEV_ORCHESTRA_GATE_TIMEOUT_MS || String(15 * 60 * 1000));
+// Concorrencia maxima para preflight paralelo e ondas de slices: evita contencao no Windows.
+export const CONCORRENCIA = Math.max(
+  1,
+  Number(process.env.DEV_ORCHESTRA_CONCORRENCIA || "0") || Math.min(4, os.cpus().length),
+);
+
+export async function mapearConcorrente<T, R>(
+  itens: T[], limite: number, fn: (item: T, idx: number) => Promise<R>,
+): Promise<R[]> {
+  const out = new Array<R>(itens.length);
+  if (itens.length === 0) return out;
+  let prox = 0;
+  const workers = Math.max(1, Math.min(limite, itens.length));
+  await Promise.all(Array.from({ length: workers }, async () => {
+    while (true) {
+      const i = prox++;
+      if (i >= itens.length) return;
+      out[i] = await fn(itens[i], i);
+    }
+  }));
+  return out;
+}
 
 // G3/S2: teto de tempo que uma slice pode ficar pausada antes de retomar sozinha.
 export const PAUSA_MAX_MS = Number(process.env.DEV_ORCHESTRA_PAUSA_MAX_MS || 1800000);
@@ -19,7 +43,7 @@ export const PAUSA_MAX_MS = Number(process.env.DEV_ORCHESTRA_PAUSA_MAX_MS || 180
 // Caixa de instrucoes/pausa de UMA slice (implementada sobre os arquivos em RUNS_DIR, ver instrucoes.ts).
 export type CaixaSlice = { tomar(): string[]; pausada(): boolean; esperar(): Promise<"retomada" | "teto"> };
 
-export type Tarefa = { tarefa: string; arquivos_alvo: string[]; descricao: string };
+export type Tarefa = { tarefa: string; arquivos_alvo: string[]; descricao: string; depende_de?: number[] };
 
 // Override opcional vindo do planner (tool): allowlist e/ou gate explicitos.
 export type Override = { cmds?: string[]; gate?: string[] };
@@ -136,28 +160,87 @@ export async function rodarShell(cmd: string, cwd: string, signal?: AbortSignal,
 
 export type ItemPreflight = { cmd: string; classe: "ok" | "esperada" | "ambiente" | "recusado"; motivo?: string; saida: string; ms: number };
 
-// Roda allowlist + gate NA BASELINE pelo shell do bridge, antes de gastar 1 token. Falha de teste/typecheck
-// e' esperada (spec sem implementacao); ambiente (padrao/timeout) ou comando recusado = nao ok.
+// Roda allowlist + gate NA BASELINE pelo shell do bridge, antes de gastar 1 token, em paralelo (ate CONCORRENCIA).
+// Falha de teste/typecheck e' esperada (spec sem implementacao); ambiente (padrao/timeout) ou comando recusado = nao ok.
 export async function preflight(
   cwd: string, cmds: string[], gateCmds: string[], scripts: Record<string, string>, signal?: AbortSignal, timeout = CMD_TIMEOUT,
 ): Promise<{ ok: boolean; itens: ItemPreflight[] }> {
   const unicos = [...new Set([...cmds, ...gateCmds])];
-  const itens: ItemPreflight[] = [];
+  const recusados: ItemPreflight[] = [];
   for (const cmd of unicos) {
     const motivo = recusaComando(cmd, scripts);
-    if (motivo) itens.push({ cmd, classe: "recusado", motivo, saida: "", ms: 0 });
+    if (motivo) recusados.push({ cmd, classe: "recusado", motivo, saida: "", ms: 0 });
   }
-  if (itens.length) return { ok: false, itens }; // recusa nao executa nada (migrate nao pode rodar nem aqui)
-  for (const cmd of unicos) {
+  if (recusados.length) return { ok: false, itens: recusados }; // recusa nao executa nada (migrate nao pode rodar nem aqui)
+  const itens = await mapearConcorrente(unicos, CONCORRENCIA, async (cmd) => {
     const t0 = Date.now();
     // comandos do GATE usam o timeout proprio (a suite inteira pode passar de 2 min); os da allowlist, o dos agentes.
     const to = gateCmds.includes(cmd) ? GATE_TIMEOUT : timeout;
     const r = await rodarShell(cmd, cwd, signal, to);
     const ms = Date.now() - t0;
     const classe = r.code === 0 ? "ok" : r.timeout || ehFalhaAmbiente(r.saida) ? "ambiente" : "esperada";
-    itens.push({ cmd, classe, motivo: r.timeout ? `timeout (${to}ms)` : r.code === 0 ? undefined : "exit " + r.code, saida: r.saida, ms });
-  }
+    return { cmd, classe, motivo: r.timeout ? `timeout (${to}ms)` : r.code === 0 ? undefined : "exit " + r.code, saida: r.saida, ms } as ItemPreflight;
+  });
   return { ok: itens.every((i) => i.classe === "ok" || i.classe === "esperada"), itens };
+}
+
+// Assinatura deterministica do working tree (rastreados + modificados + untracked) via index temporario:
+// sobrevive ao `git commit -m "test: spec..."` entre doctor_orchestra e executar_orchestra sem falsos hits.
+export async function assinaturaArvore(cwd: string): Promise<string> {
+  let idxRel: string;
+  try {
+    idxRel = (await git(cwd, ["rev-parse", "--git-path", "index"])).trim();
+    if (!idxRel) return "";
+  } catch { return ""; }
+  const idxReal = path.isAbsolute(idxRel) ? idxRel : path.resolve(cwd, idxRel);
+  const tmpIdx = path.join(os.tmpdir(), "dev-orchestra-idx-" + randomUUID());
+  const env = { ...process.env, GIT_INDEX_FILE: tmpIdx };
+  try {
+    try { await fs.copyFile(idxReal, tmpIdx); } catch {} // repo sem commit inicial pode nao ter index ainda
+    await pexec("git", ["add", "-A"], { cwd, env, windowsHide: true, maxBuffer: 16 * 1024 * 1024 });
+    const { stdout } = await pexec("git", ["write-tree"], { cwd, env, windowsHide: true, maxBuffer: 1024 * 1024 });
+    return stdout.trim();
+  } catch {
+    return "";
+  } finally {
+    await fs.rm(tmpIdx, { force: true }).catch(() => {});
+    await fs.rm(tmpIdx + ".lock", { force: true }).catch(() => {});
+  }
+}
+
+const PREFLIGHT_CACHE_TTL_MS = 10 * 60_000;
+const cachePreflight = new Map<string, { ts: number; res: { ok: boolean; itens: ItemPreflight[] } }>();
+export function limparCachePreflight(): void { cachePreflight.clear(); }
+
+// Preflight com cache em memoria (TTL 10 min) chaveado por cwd + assinaturaArvore + comandos unicos.
+export async function preflightCacheado(
+  cwd: string, cmds: string[], gateCmds: string[], scripts: Record<string, string>,
+  signal?: AbortSignal, timeout = CMD_TIMEOUT, agora: () => number = Date.now,
+): Promise<{ ok: boolean; itens: ItemPreflight[]; cacheHit: boolean }> {
+  const unicos = [...new Set([...cmds, ...gateCmds])];
+  if (unicos.some((c) => recusaComando(c, scripts))) {
+    const res = await preflight(cwd, cmds, gateCmds, scripts, signal, timeout);
+    return { ...res, cacheHit: false };
+  }
+  const sha = await assinaturaArvore(cwd);
+  const cwdNorm = process.platform === "win32" ? path.resolve(cwd).toLowerCase() : path.resolve(cwd);
+  const chave = sha ? `${cwdNorm}\n${sha}\n${JSON.stringify(unicos)}` : "";
+  if (chave) {
+    const hit = cachePreflight.get(chave);
+    if (hit && agora() - hit.ts < PREFLIGHT_CACHE_TTL_MS) {
+      return { ok: hit.res.ok, itens: hit.res.itens.map((i) => ({ ...i })), cacheHit: true };
+    }
+    if (hit) cachePreflight.delete(chave);
+  }
+  const res = await preflight(cwd, cmds, gateCmds, scripts, signal, timeout);
+  if (chave && res.ok) {
+    if (cachePreflight.size >= 32) {
+      const primeira = cachePreflight.keys().next().value;
+      if (primeira) cachePreflight.delete(primeira);
+    }
+    cachePreflight.set(chave, { ts: agora(), res });
+  }
+  return { ...res, cacheHit: false };
 }
 
 // Texto da tabela do doctor/painel. Saida so pra quem nao passou (cauda curta).
@@ -172,8 +255,14 @@ export function textoPreflight(itens: ItemPreflight[]): string {
 
 // Falha de ambiente no meio da run: sobe ate o construir/rodar, que param tudo (ENV-FAILED).
 export class AmbienteError extends Error {
-  tokensIn = 0; tokensOut = 0;
+  tokensIn = 0; tokensOut = 0; tokensCache = 0;
   constructor(public cmd: string, public saida: string) { super("falha de ambiente: " + cmd); }
+}
+
+// Normaliza caminho relativo pra comparacao (alvos, isolamento de onda, cache de ignore). win32 e' case-insensitive.
+export function chaveAlvo(rel: string): string {
+  const norm = rel.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+/g, "/").replace(/\/$/, "");
+  return process.platform === "win32" ? norm.toLowerCase() : norm;
 }
 
 // Guarda de escrita (motivo ou null): o agente nao "conserta" ambiente criando shim, mexendo em
@@ -306,24 +395,30 @@ export function ehTeste(rel: string): boolean {
 }
 
 // Custo em USD do slice: Go e' assinatura (0); senao PEAK nos dias uteis (UTC) 01h-04h e 06h-10h, senao
-// OFF-PEAK. Precos por milhao de tokens via env (defaults da DeepSeek nativa).
-export function custoUSD(tin: number, tout: number, when: Date = new Date(), provedor: string = PROVEDOR_ID): number {
+// OFF-PEAK. Precos por milhao de tokens via env (defaults da DeepSeek nativa / V4.1 Flash 1214).
+export function custoUSD(
+  tin: number, tout: number, when: Date = new Date(), provedor: string = PROVEDOR_ID, tcache = 0,
+): number {
   if (provedor === "go") return 0; // assinatura: nao ha custo por token
   const dia = when.getUTCDay();   // 0=domingo, 6=sabado
   const hora = when.getUTCHours();
   const peak = dia >= 1 && dia <= 5 && ((hora >= 1 && hora < 4) || (hora >= 6 && hora < 10));
   const inP = Number(process.env.DEV_ORCHESTRA_PRICE_IN_PEAK ?? "0.30");
   const inO = Number(process.env.DEV_ORCHESTRA_PRICE_IN_OFFPEAK ?? "0.15");
+  const cacheP = Number(process.env.DEV_ORCHESTRA_PRICE_CACHE_PEAK ?? "0.006");
+  const cacheO = Number(process.env.DEV_ORCHESTRA_PRICE_CACHE_OFFPEAK ?? "0.003");
   const outP = Number(process.env.DEV_ORCHESTRA_PRICE_OUT_PEAK ?? "1.20");
   const outO = Number(process.env.DEV_ORCHESTRA_PRICE_OUT_OFFPEAK ?? "0.60");
-  return (tin / 1e6) * (peak ? inP : inO) + (tout / 1e6) * (peak ? outP : outO);
+  const cache = Math.max(0, Math.min(tin, tcache));
+  const semCache = tin - cache;
+  return (semCache / 1e6) * (peak ? inP : inO) + (cache / 1e6) * (peak ? cacheP : cacheO) + (tout / 1e6) * (peak ? outP : outO);
 }
 
 // Evento de metrica do slice (o dashboard consome pra agregar a run). Tipado localmente pra compilar
 // mesmo antes do union Evento ganhar a variante "metrica" (quando ganhar, continua valido).
 type EventoMetrica = {
   t: "metrica"; slice: number; iteracoes: number; passouDePrimeira: boolean;
-  tocouNoTeste: number; falhasAmbiente: number; tokensIn: number; tokensOut: number; custoUSD: number; ms: number;
+  tocouNoTeste: number; falhasAmbiente: number; tokensIn: number; tokensOut: number; tokensCache?: number; custoUSD: number; ms: number;
 };
 
 // Resolve um caminho relativo garantindo que fica DENTRO do projeto; senao null.
@@ -334,8 +429,8 @@ export function dentro(base: string, rel: string): string | null {
 
 // Ferramentas expostas ao agente (formato Anthropic tool-use).
 export const FERRAMENTAS: Ferramenta[] = [
-  { name: "ler_arquivo", description: "Le o conteudo de um arquivo do projeto (caminho relativo).",
-    input_schema: { type: "object", properties: { caminho: { type: "string" } }, required: ["caminho"] } },
+  { name: "ler_arquivo", description: "Le o conteudo de um arquivo do projeto (caminho relativo). Use inicio/fim (1-based) para ler so' um trecho de arquivos grandes.",
+    input_schema: { type: "object", properties: { caminho: { type: "string" }, inicio: { type: "number" }, fim: { type: "number" } }, required: ["caminho"] } },
   { name: "listar", description: "Lista arquivos/pastas de um diretorio do projeto (relativo). Use '.' pra raiz.",
     input_schema: { type: "object", properties: { caminho: { type: "string" } }, required: ["caminho"] } },
   { name: "buscar", description: "Busca um regex (ou texto) nos arquivos do projeto e devolve 'arquivo:linha: texto'. caminho opcional restringe a uma pasta.",
@@ -353,9 +448,71 @@ export const FERRAMENTAS: Ferramenta[] = [
 export type CtxAgente = {
   base: string; escritos: Set<string>; comandos: string[]; cmds: string[]; emit: Emitir; sliceIdx: number;
   alvos: string[]; exes: Set<string>;
-  falhasCmd: number; falhasAmbiente: number; tokensIn: number; tokensOut: number; tocouNoTeste: number;
+  falhasCmd: number; falhasAmbiente: number; tokensIn: number; tokensOut: number; tokensCache?: number; tocouNoTeste: number;
   ultimaVerificacaoOk: boolean | null; signal?: AbortSignal;
+  ignoreCache?: Map<string, boolean>;
+  diffsPendentes?: Promise<void>[];
+  paralela?: boolean;
+  instruidoUsuario?: boolean;
+  reservasOnda?: Map<string, number>;
 };
+
+const DIRS_IGNORADOS = new Set(["node_modules", ".git", "dist", "build", ".next", ".orchestra", ".claude", ".turbo", "coverage"]);
+
+async function listarArquivosPodados(dir: string): Promise<string[]> {
+  const out: string[] = [];
+  const pilha = [dir];
+  while (pilha.length) {
+    const atual = pilha.pop()!;
+    let entradas;
+    try { entradas = await fs.readdir(atual, { withFileTypes: true }); }
+    catch { continue; }
+    entradas.sort((a, b) => a.name.localeCompare(b.name));
+    const subdirs: string[] = [];
+    for (const e of entradas) {
+      const full = path.join(atual, e.name);
+      if (e.isDirectory()) {
+        if (!DIRS_IGNORADOS.has(e.name)) subdirs.push(full);
+      } else if (e.isFile()) {
+        out.push(full);
+      }
+    }
+    for (let i = subdirs.length - 1; i >= 0; i--) pilha.push(subdirs[i]);
+  }
+  return out;
+}
+
+async function estaIgnorado(ctx: CtxAgente, rel: string): Promise<boolean> {
+  const k = chaveAlvo(rel);
+  const cache = (ctx.ignoreCache ??= new Map());
+  if (cache.has(k)) return cache.get(k)!;
+  const r = await gitOk(ctx.base, ["check-ignore", "-q", "--", rel]);
+  cache.set(k, r);
+  return r;
+}
+
+function agendarDiff(ctx: CtxAgente, rel: string): void {
+  const p = git(ctx.base, ["diff", "--", rel])
+    .catch(() => "(diff indisponivel)")
+    .then((patch) => ctx.emit({ t: "diff", arquivo: rel, patch }));
+  (ctx.diffsPendentes ??= []).push(p);
+}
+
+// Em onda paralela (>1 slice), isola a escrita nos arquivos_alvo da slice (ou teste novo exclusivo / instrucao do usuario).
+function checarIsolamentoOnda(ctx: CtxAgente, rel: string, ehNovoTeste: boolean): string | null {
+  if (!ctx.paralela) return null;
+  const k = chaveAlvo(rel);
+  const dono = ctx.reservasOnda?.get(k);
+  if (dono !== undefined && dono !== ctx.sliceIdx) {
+    return `arquivo em uso por outra slice paralela (S${dono})`;
+  }
+  const nosAlvos = ctx.alvos.some((a) => chaveAlvo(a) === k);
+  if (!nosAlvos && !ehNovoTeste && !ctx.instruidoUsuario) {
+    return `fora dos arquivos_alvo em onda paralela; foque em: ${ctx.alvos.join(", ")}`;
+  }
+  ctx.reservasOnda?.set(k, ctx.sliceIdx);
+  return null;
+}
 
 // Executa UMA ferramenta e devolve o texto de resultado que volta pro agente (nunca lanca).
 export async function execFerramenta(ctx: CtxAgente, nome: string, input: any): Promise<string> {
@@ -366,7 +523,18 @@ export async function execFerramenta(ctx: CtxAgente, nome: string, input: any): 
       const caminho = String(input?.caminho ?? "");
       const alvo = dentro(base, caminho);
       if (!alvo) { tool(caminho, false, "fora do projeto"); return "ERRO: caminho fora do projeto"; }
-      try { const c = await fs.readFile(alvo, "utf8"); tool(caminho, true); return c; }
+      try {
+        const c = await fs.readFile(alvo, "utf8");
+        const ini = input?.inicio !== undefined && Number.isFinite(Number(input.inicio)) && Number(input.inicio) >= 1 ? Math.trunc(Number(input.inicio)) : null;
+        const fimL = input?.fim !== undefined && Number.isFinite(Number(input.fim)) && Number(input.fim) >= 1 ? Math.trunc(Number(input.fim)) : null;
+        tool(caminho, true);
+        if (ini === null && fimL === null) return c;
+        const linhas = c.split("\n");
+        const a = Math.max(1, ini ?? 1);
+        const b = Math.min(linhas.length, fimL ?? linhas.length);
+        if (a > linhas.length || a > b) return `(vazio: arquivo tem ${linhas.length} linhas)`;
+        return `[linhas ${a}-${b} de ${linhas.length}]\n` + linhas.slice(a - 1, b).join("\n");
+      }
       catch { tool(caminho, false, "nao existe"); return "ERRO: arquivo nao existe"; }
     }
     if (nome === "listar") {
@@ -386,22 +554,37 @@ export async function execFerramenta(ctx: CtxAgente, nome: string, input: any): 
       if (!dir) { tool(caminho, false, "fora do projeto"); return "ERRO: caminho fora do projeto"; }
       let re: RegExp;
       try { re = new RegExp(padrao, "i"); } catch { re = new RegExp(padrao.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i"); }
-      let arquivos: string[];
-      try { arquivos = (await fs.readdir(dir, { recursive: true })) as string[]; }
-      catch { tool(caminho, false, "nao existe"); return "ERRO: diretorio nao existe"; }
+      try {
+        if (!(await fs.stat(dir)).isDirectory()) throw 0;
+      } catch { tool(caminho, false, "nao existe"); return "ERRO: diretorio nao existe"; }
+      const arquivos = await listarArquivosPodados(dir);
       const achados: string[] = [];
-      for (const f of arquivos) {
-        const rel = path.relative(base, path.join(dir, f)).replace(/\\/g, "/");
-        if (/(^|\/)(node_modules|\.git|dist|build)(\/|$)/.test(rel)) continue;
-        let c: string;
-        try { const st = await fs.stat(path.join(dir, f)); if (!st.isFile() || st.size > 1e6) continue; c = await fs.readFile(path.join(dir, f), "utf8"); }
-        catch { continue; }
-        const linhas = c.split("\n");
-        for (let i = 0; i < linhas.length && achados.length < 100; i++) {
-          if (re.test(linhas[i])) achados.push(`${rel}:${i + 1}: ${linhas[i].trim().slice(0, 200)}`);
+      let cortado = false;
+      for (let start = 0; start < arquivos.length && !cortado; start += 16) {
+        const lote = arquivos.slice(start, start + 16);
+        const porArq = await Promise.all(lote.map(async (full) => {
+          try {
+            const st = await fs.stat(full);
+            if (st.size > 1e6) return [];
+            const c = await fs.readFile(full, "utf8");
+            const rel = path.relative(base, full).replace(/\\/g, "/");
+            const hits: string[] = [];
+            const linhas = c.split("\n");
+            for (let i = 0; i < linhas.length && hits.length < 100; i++) {
+              if (re.test(linhas[i])) hits.push(`${rel}:${i + 1}: ${linhas[i].trim().slice(0, 200)}`);
+            }
+            return hits;
+          } catch { return []; }
+        }));
+        for (const hits of porArq) {
+          for (const h of hits) {
+            if (achados.length >= 100) { cortado = true; break; }
+            achados.push(h);
+          }
+          if (cortado) break;
         }
-        if (achados.length >= 100) { achados.push("(cortado em 100 resultados; refine o padrao)"); break; }
       }
+      if (cortado) achados.push("(cortado em 100 resultados; refine o padrao)");
       tool(padrao, true);
       return achados.join("\n") || "(nenhum resultado)";
     }
@@ -434,17 +617,18 @@ export async function execFerramenta(ctx: CtxAgente, nome: string, input: any): 
         tool(rel, false, "arquivo de teste (imutavel)");
         return "RECUSADO (teste imutavel): altere o codigo, nao o teste";
       }
-      const ignorado = await gitOk(base, ["check-ignore", "-q", "--", rel]);
+      const ignorado = await estaIgnorado(ctx, rel);
       const proibido = escritaProibida(rel, ctx.alvos, ignorado, ctx.exes, atual, conteudo);
       if (proibido) { tool(rel, false, proibido); return `RECUSADO (fora do que o swarm pode escrever): ${proibido}`; }
+      const isolado = checarIsolamentoOnda(ctx, rel, ehTeste(rel) && !atual);
+      if (isolado) { tool(rel, false, isolado); return `RECUSADO (${isolado})`; }
       const motivo = atual ? destrutivo(rel, atual, conteudo) : (conteudo.trim() ? null : "saida vazia");
       if (motivo) { tool(rel, false, motivo); return `RECUSADO (original preservado): ${motivo}`; }
       await fs.mkdir(path.dirname(alvo), { recursive: true });
       await fs.writeFile(alvo, conteudo, "utf8");
       ctx.escritos.add(rel);
       tool(rel, true);
-      const patch = await git(base, ["diff", "--", rel]).catch(() => "(diff indisponivel)");
-      emit({ t: "diff", arquivo: rel, patch });
+      agendarDiff(ctx, rel);
       return "ok";
     }
     if (nome === "apagar_arquivo") {
@@ -459,14 +643,15 @@ export async function execFerramenta(ctx: CtxAgente, nome: string, input: any): 
         tool(rel, false, "arquivo de teste (imutavel)");
         return "RECUSADO (teste imutavel): altere o codigo, nao o teste";
       }
-      const ignorado = await gitOk(base, ["check-ignore", "-q", "--", rel]);
+      const ignorado = await estaIgnorado(ctx, rel);
       const proibido = escritaProibida(rel, ctx.alvos, ignorado, ctx.exes, atual, null);
       if (proibido) { tool(rel, false, proibido); return `RECUSADO (fora do que o swarm pode apagar): ${proibido}`; }
+      const isolado = checarIsolamentoOnda(ctx, rel, false);
+      if (isolado) { tool(rel, false, isolado); return `RECUSADO (${isolado})`; }
       await fs.unlink(alvo);
       ctx.escritos.add(rel);
       tool(rel, true);
-      const patch = await git(base, ["diff", "--", rel]).catch(() => "(diff indisponivel)");
-      emit({ t: "diff", arquivo: rel, patch });
+      agendarDiff(ctx, rel);
       return "ok (apagado)";
     }
     if (nome === "rodar_comando") {
@@ -493,39 +678,132 @@ export async function execFerramenta(ctx: CtxAgente, nome: string, input: any): 
   }
 }
 
+const ORCAMENTO_ALVOS_BYTES = 32 * 1024;
+const LIMITE_ARQUIVO_ALVO_BYTES = 24 * 1024;
+
+// Pre-injeta o conteudo dos arquivos_alvo existentes no turno 0 (ate 32 KB) para poupar 1-2 turnos de leitura
+// e manter o prefixo de KV cache imutavel durante toda a slice.
+export async function montarContextoAlvos(base: string, alvos: string[]): Promise<string> {
+  if (!alvos.length) return "";
+  const blocos: string[] = [];
+  let usado = 0;
+  const vistos = new Set<string>();
+  for (const rel of alvos) {
+    const k = chaveAlvo(rel);
+    if (!k || vistos.has(k)) continue;
+    vistos.add(k);
+    const alvo = dentro(base, rel);
+    if (!alvo || /(^|\/)node_modules(\/|$)/i.test(k)) continue;
+    try {
+      const st = await fs.stat(alvo);
+      if (!st.isFile()) continue;
+      if (st.size > LIMITE_ARQUIVO_ALVO_BYTES || usado + st.size > ORCAMENTO_ALVOS_BYTES) {
+        blocos.push(`--- ${rel} [arquivo existente: ${st.size} bytes — use ler_arquivo com inicio/fim] ---`);
+        continue;
+      }
+      const c = await fs.readFile(alvo, "utf8");
+      usado += st.size;
+      blocos.push(`--- ${rel} ---\n${c}`);
+    } catch {
+      blocos.push(`--- ${rel} (novo arquivo) ---`);
+    }
+  }
+  return blocos.length ? "\n\nConteudo atual dos arquivos-alvo:\n" + blocos.join("\n\n") : "";
+}
+
+const TOOLS_LEITURA = new Set(["ler_arquivo", "listar", "buscar"]);
+const TOOLS_ESCRITA = new Set(["escrever_arquivo", "editar_arquivo", "apagar_arquivo"]);
+
+// Executa tool_use do mesmo turno em lotes paralelos seguros (aproveitando parallel tool calling do V4.1 1214):
+// leituras contiguas em paralelo; escritas contiguas em arquivos distintos em paralelo; mesmo arquivo ou rodar_comando em serie.
+export async function executarLoteTools(
+  ctx: CtxAgente,
+  usos: { id: string; name: string; input: any }[],
+  execFn: (ctx: CtxAgente, nome: string, input: any) => Promise<string> = execFerramenta,
+): Promise<{ type: "tool_result"; tool_use_id: string; content: string }[]> {
+  const resultados: { type: "tool_result"; tool_use_id: string; content: string }[] = [];
+  let lote: { id: string; name: string; input: any }[] = [];
+  let modoLote: "leitura" | "escrita" | null = null;
+  const arqsLote = new Set<string>();
+
+  const descarregar = async () => {
+    if (!lote.length) return;
+    const atual = lote;
+    lote = [];
+    modoLote = null;
+    arqsLote.clear();
+    const outs = atual.length === 1
+      ? [await execFn(ctx, atual[0].name, atual[0].input)]
+      : await Promise.all(atual.map((u) => execFn(ctx, u.name, u.input)));
+    for (let i = 0; i < atual.length; i++) {
+      resultados.push({ type: "tool_result", tool_use_id: atual[i].id, content: outs[i] });
+    }
+  };
+
+  for (const u of usos) {
+    if (TOOLS_LEITURA.has(u.name)) {
+      if (modoLote !== "leitura") await descarregar();
+      modoLote = "leitura";
+      lote.push(u);
+      continue;
+    }
+    if (TOOLS_ESCRITA.has(u.name)) {
+      const k = chaveAlvo(String(u.input?.caminho ?? ""));
+      if (modoLote !== "escrita" || !k || arqsLote.has(k)) await descarregar();
+      modoLote = "escrita";
+      if (k) arqsLote.add(k);
+      lote.push(u);
+      continue;
+    }
+    await descarregar();
+    const out = await execFn(ctx, u.name, u.input);
+    resultados.push({ type: "tool_result", tool_use_id: u.id, content: out });
+  }
+  await descarregar();
+  return resultados;
+}
+
 // UM agente: loop multi-turn tool_use<->tool_result ate end_turn ou o teto de turnos.
 // msgFn injetavel pro selftest (client fake, sem rede). sliceIdx identifica o card/feed no dashboard
 // (slices do plano usam 1..N). cmds e' a allowlist resolvida.
 // Erro de API/turno vira slice falha COM os tokens ja gastos; cancelamento (CanceladoError) sobe.
 export async function agente(
   base: string, feature: string, t: Tarefa, emit: Emitir, sliceIdx: number, cmds: string[], msgFn: MensagemFn = mensagemReal,
-  signal?: AbortSignal, caixa?: CaixaSlice,
+  signal?: AbortSignal, caixa?: CaixaSlice, ondaOpts?: { paralela?: boolean; reservasOnda?: Map<string, number> },
 ): Promise<{
   escritos: string[]; comandos: string[]; ok: boolean; motivo: string; semMudancas: boolean;
-  iteracoes: number; passouDePrimeira: boolean; tocouNoTeste: number; falhasAmbiente: number; tokensIn: number; tokensOut: number;
+  iteracoes: number; passouDePrimeira: boolean; tocouNoTeste: number; falhasAmbiente: number; tokensIn: number; tokensOut: number; tokensCache: number;
 }> {
   const sys =
     "Voce e um agente CODER de um swarm. Implemente a tarefa editando o projeto pelas ferramentas. " +
-    "Fluxo: ache o que importa (buscar/listar/ler_arquivo); mude arquivo existente com editar_arquivo (trecho " +
-    "antigo -> novo) e crie arquivo novo com escrever_arquivo (conteudo COMPLETO, sem cercas ```); remova arquivo com apagar_arquivo; havendo comando de verificacao permitido rode " +
+    "Fluxo: ache o que importa (buscar/listar/ler_arquivo); os arquivos-alvo ja incluidos no pedido inicial estao atualizados (nao chame ler_arquivo neles antes de editar). " +
+    "Quando precisar ler/buscar varios arquivos ou editar arquivos independentes, agrupe as tool calls no MESMO turno em paralelo. " +
+    "Mude arquivo existente com editar_arquivo (trecho antigo -> novo) e crie arquivo novo com escrever_arquivo (conteudo COMPLETO, sem cercas ```); remova arquivo com apagar_arquivo; havendo comando de verificacao permitido rode " +
     "com rodar_comando e conserte os erros ate passar. Ao EDITAR arquivo existente, preserve toda a estrutura; " +
     "mude so o que a tarefa pede. Quando terminar, responda um resumo curto (sem mais tool calls). " +
     "Rode so o comando de verificacao desta slice (nao rode suites extras); assim que passar, encerre com o resumo. " +
     "Se chegar uma mensagem comecando com 'INSTRUCAO DO USUARIO:', ela vem do dono da run durante a execucao e tem prioridade sobre a tarefa original: cumpra-a (mesmo que mude arquivos fora dos alvos) antes de terminar.";
+  const contextoAlvos = await montarContextoAlvos(base, t.arquivos_alvo);
   const user =
     `Feature: ${feature}\nTarefa: ${t.tarefa}\nArquivos-alvo: ${t.arquivos_alvo.join(", ") || "(voce decide)"}\n` +
     `Detalhes: ${t.descricao}\n` +
-    (cmds.length ? `Comandos de verificacao permitidos: ${cmds.join(" | ")}` : "Sem comandos de verificacao disponiveis.");
+    (cmds.length ? `Comandos de verificacao permitidos: ${cmds.join(" | ")}` : "Sem comandos de verificacao disponiveis.") +
+    contextoAlvos;
   const ctx: CtxAgente = {
     base, escritos: new Set(), comandos: [], cmds, emit, sliceIdx,
     alvos: t.arquivos_alvo, exes: exesDe(cmds),
-    falhasCmd: 0, falhasAmbiente: 0, tokensIn: 0, tokensOut: 0, tocouNoTeste: 0,
+    falhasCmd: 0, falhasAmbiente: 0, tokensIn: 0, tokensOut: 0, tokensCache: 0, tocouNoTeste: 0,
     ultimaVerificacaoOk: null, signal,
+    ignoreCache: new Map(),
+    diffsPendentes: [],
+    paralela: ondaOpts?.paralela,
+    reservasOnda: ondaOpts?.reservasOnda,
   };
   const fim = (ok: boolean, motivo: string, semMudancas = false) => ({
     escritos: [...ctx.escritos], comandos: ctx.comandos, ok, motivo, semMudancas,
     iteracoes: ctx.falhasCmd, passouDePrimeira: ok && ctx.falhasCmd === 0,
-    tocouNoTeste: ctx.tocouNoTeste, falhasAmbiente: ctx.falhasAmbiente, tokensIn: ctx.tokensIn, tokensOut: ctx.tokensOut,
+    tocouNoTeste: ctx.tocouNoTeste, falhasAmbiente: ctx.falhasAmbiente,
+    tokensIn: ctx.tokensIn, tokensOut: ctx.tokensOut, tokensCache: ctx.tokensCache ?? 0,
   });
   const opts = {
     signal,
@@ -545,6 +823,7 @@ export async function agente(
       }
       const ins = caixa?.tomar() ?? [];
       if (ins.length) {
+        ctx.instruidoUsuario = true;
         const instr = "INSTRUCAO DO USUARIO: " + ins.join("\n");
         const ultima = messages[messages.length - 1];
         if (typeof ultima.content === "string") ultima.content = ultima.content + "\n\n" + instr;
@@ -552,7 +831,11 @@ export async function agente(
         for (const i of ins) emit({ t: "instrucao", slice: sliceIdx, texto: i });
       }
       const { blocos, stop, usage } = await msgFn(sys, messages, FERRAMENTAS, opts);
-      if (usage) { ctx.tokensIn += Number(usage.in ?? 0); ctx.tokensOut += Number(usage.out ?? 0); }
+      if (usage) {
+        ctx.tokensIn += Number(usage.in ?? 0);
+        ctx.tokensOut += Number(usage.out ?? 0);
+        ctx.tokensCache = (ctx.tokensCache ?? 0) + Number(usage.cache ?? 0);
+      }
       messages.push({ role: "assistant", content: blocos });
       const usos = blocos.filter((b: any) => b?.type === "tool_use");
       if (stop !== "tool_use" || usos.length === 0) {
@@ -561,20 +844,23 @@ export async function agente(
         if (ctx.ultimaVerificacaoOk) return fim(true, "", true);
         return fim(false, "nenhum arquivo escrito");
       }
-      const resultados = [];
-      for (const u of usos) {
-        const out = await execFerramenta(ctx, u.name, u.input);
-        resultados.push({ type: "tool_result", tool_use_id: u.id, content: out });
-      }
+      const resultados = await executarLoteTools(ctx, usos);
       messages.push({ role: "user", content: resultados });
     }
     return fim(false, `teto de ${MAX_TURNS} turnos atingido`);
     } catch (e: any) {
       if (e instanceof CanceladoError || signal?.aborted) throw new CanceladoError();
-      if (e instanceof AmbienteError) { e.tokensIn = ctx.tokensIn; e.tokensOut = ctx.tokensOut; throw e; } // custo da slice nao some
+      if (e instanceof AmbienteError) {
+        e.tokensIn = ctx.tokensIn;
+        e.tokensOut = ctx.tokensOut;
+        e.tokensCache = ctx.tokensCache ?? 0;
+        throw e;
+      } // custo da slice nao some
       return fim(false, `erro: ${String(e?.message ?? e).slice(0, 120)}`);
     }
   } finally {
+    // Garante que todo diff disparado em background foi emitido antes de fechar a slice / rodar o gate.
+    if (ctx.diffsPendentes?.length) await Promise.allSettled(ctx.diffsPendentes);
     // G3/S2: instrucao que chegou depois do ultimo turno nao entra em lugar nenhum: emite como descartada.
     if (caixa) for (const t of caixa.tomar()) emit({ t: "instrucao", slice: sliceIdx, texto: t, descartada: true });
   }
@@ -587,10 +873,111 @@ function mesmaCwd(a: string, b: string): boolean {
   return process.platform === "win32" ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
 }
 
-// Run MORTA = mesma feature+cwd, sem painel, pid morto (sem pid = run antiga = morta). slices = prefixo
-// 1-based ja' ok com a mesma tarefa; [] = achou mas nada a pular.
+// Constroi o mapa de dependencias efetivas (1-based) de um plano:
+// - `depende_de` explicito;
+// - slice com `arquivos_alvo: []` e' barreira serial (depende de todas < i, e todas > i dependem dela);
+// - slices j < i que compartilham algum `arquivos_alvo` (normalizado) serializam j -> i (a menos que j dependa de i).
+export function dependenciasDe(plano: { arquivos_alvo?: string[]; depende_de?: number[] }[]): Map<number, Set<number>> {
+  const n = plano.length;
+  const deps = new Map<number, Set<number>>();
+  const alvos = new Map<number, Set<string>>();
+  for (let i = 1; i <= n; i++) {
+    deps.set(i, new Set(plano[i - 1].depende_de ?? []));
+    alvos.set(i, new Set((plano[i - 1].arquivos_alvo ?? []).map(chaveAlvo).filter(Boolean)));
+  }
+  for (let i = 1; i <= n; i++) {
+    if (alvos.get(i)!.size === 0) {
+      for (let j = 1; j < i; j++) deps.get(i)!.add(j);
+      for (let k = i + 1; k <= n; k++) deps.get(k)!.add(i);
+    }
+  }
+  for (let i = 1; i <= n; i++) {
+    const ai = alvos.get(i)!;
+    if (ai.size === 0) continue;
+    for (let j = 1; j < i; j++) {
+      const aj = alvos.get(j)!;
+      if (aj.size === 0) continue;
+      let colide = false;
+      for (const a of ai) if (aj.has(a)) { colide = true; break; }
+      if (colide && !deps.get(j)!.has(i)) deps.get(i)!.add(j);
+    }
+  }
+  return deps;
+}
+
+// Valida indices de `depende_de` (1..N, sem auto-dependencia) e recusa ciclos no grafo efetivo.
+export function validarPlano(plano: Tarefa[]): void {
+  const n = plano.length;
+  for (let i = 1; i <= n; i++) {
+    for (const d of plano[i - 1].depende_de ?? []) {
+      if (!Number.isInteger(d) || d < 1 || d > n || d === i) {
+        throw new Error(`depende_de invalido na slice S${i}: ${d} (esperado inteiro entre 1 e ${n}, diferente de ${i})`);
+      }
+    }
+  }
+  const deps = dependenciasDe(plano);
+  const feitas = new Set<number>();
+  while (feitas.size < n) {
+    let avancou = false;
+    for (let i = 1; i <= n; i++) {
+      if (feitas.has(i)) continue;
+      let pronta = true;
+      for (const d of deps.get(i)!) if (!feitas.has(d)) { pronta = false; break; }
+      if (pronta) { feitas.add(i); avancou = true; }
+    }
+    if (!avancou) {
+      const presas = [];
+      for (let i = 1; i <= n; i++) if (!feitas.has(i)) presas.push("S" + i);
+      throw new Error(`ciclo em depende_de envolvendo slices: ${presas.join(", ")}`);
+    }
+  }
+}
+
+// Agrupa slices 1..N em ondas paralelas seguras (cada onda e' um array de indices 1-based).
+// Slices na mesma onda tem todas as dependencias concluidas e arquivos_alvo nao-vazios mutuamente disjuntos.
+export function planejarOndas(plano: Tarefa[]): number[][] {
+  validarPlano(plano);
+  const n = plano.length;
+  const deps = dependenciasDe(plano);
+  const alvos = new Map<number, Set<string>>();
+  for (let i = 1; i <= n; i++) {
+    alvos.set(i, new Set((plano[i - 1].arquivos_alvo ?? []).map(chaveAlvo).filter(Boolean)));
+  }
+  const feitas = new Set<number>();
+  const ondas: number[][] = [];
+  while (feitas.size < n) {
+    const prontas: number[] = [];
+    for (let i = 1; i <= n; i++) {
+      if (feitas.has(i)) continue;
+      let ok = true;
+      for (const d of deps.get(i)!) if (!feitas.has(d)) { ok = false; break; }
+      if (ok) prontas.push(i);
+    }
+    const onda: number[] = [];
+    const usadosNaOnda = new Set<string>();
+    for (const idx of prontas) {
+      const a = alvos.get(idx)!;
+      if (a.size === 0) {
+        if (onda.length === 0) { onda.push(idx); break; }
+        continue;
+      }
+      let colide = false;
+      for (const arq of a) if (usadosNaOnda.has(arq)) { colide = true; break; }
+      if (colide) continue;
+      onda.push(idx);
+      for (const arq of a) usadosNaOnda.add(arq);
+    }
+    ondas.push(onda);
+    for (const idx of onda) feitas.add(idx);
+  }
+  return ondas;
+}
+
+// Run MORTA = mesma feature+cwd, sem painel, pid morto (sem pid = run antiga = morta).
+// slices = indices 1-based ja' ok com a mesma tarefa cujas dependencias no DAG tambem estao ok; [] = achou mas nada a pular.
 export function acharRunMorta(
-  runs: Map<string, Evento[]>, cwd: string, feature: string, plano: { tarefa: string }[], vivo: (pid: number) => boolean,
+  runs: Map<string, Evento[]>, cwd: string, feature: string,
+  plano: { tarefa: string; arquivos_alvo?: string[]; depende_de?: number[] }[], vivo: (pid: number) => boolean,
 ): { de: string; slices: number[] } | null {
   let morta: { id: string; evs: Evento[]; ts: number } | null = null;
   for (const [id, evs] of runs) {
@@ -603,12 +990,24 @@ export function acharRunMorta(
     if (!morta || ts > morta.ts) morta = { id, evs, ts };
   }
   if (!morta) return null;
-  const slices: number[] = [];
+  const okDireto = new Set<number>();
   for (let i = 0; i < plano.length; i++) {
     const ev = [...morta.evs].reverse().find((e) => e.t === "slice" && e.idx === i + 1);
-    if (!ev || ev.t !== "slice" || ev.status !== "ok" || ev.tarefa !== plano[i].tarefa) break;
-    slices.push(i + 1);
+    if (ev && ev.t === "slice" && ev.status === "ok" && ev.tarefa === plano[i].tarefa) okDireto.add(i + 1);
   }
+  const deps = dependenciasDe(plano);
+  const aprovadas = new Set<number>();
+  let mudou = true;
+  while (mudou) {
+    mudou = false;
+    for (const idx of okDireto) {
+      if (aprovadas.has(idx)) continue;
+      let depsOk = true;
+      for (const d of deps.get(idx) ?? []) if (!aprovadas.has(d)) { depsOk = false; break; }
+      if (depsOk) { aprovadas.add(idx); mudou = true; }
+    }
+  }
+  const slices = [...aprovadas].sort((a, b) => a - b);
   return { de: morta.id, slices };
 }
 
@@ -619,87 +1018,154 @@ export function marcarInterrompida(dir: string, id: string, novo: string): void 
 
 export type Resultado = {
   tarefa: string; ok: boolean; escritos: string[]; comandos: string[]; motivo: string;
-  iteracoes: number; passouDePrimeira: boolean; tocouNoTeste: number; falhasAmbiente: number; tokensIn: number; tokensOut: number;
+  iteracoes: number; passouDePrimeira: boolean; tocouNoTeste: number; falhasAmbiente: number; tokensIn: number; tokensOut: number; tokensCache?: number;
 };
 
-// Executa o plano SERIAL: um agente por slice, na ordem. Emite "fila" pra todas de saida, depois
-// "rodando"/"ok"/"incompleta" conforme cada uma processa, e uma "metrica" por slice. PARA na primeira
-// slice que falhar (as seguintes costumam depender dela) ou no cancelamento: o resto vira "pulada".
-// `retomada` (opcional): slices do prefixo ja' concluido pela run morta `de` — nao chamam agente.
+// Executa o plano em ONDAS PARALELAS (DAG por arquivos_alvo disjuntos + depende_de; [] e' barreira serial).
+// Emite "fila" pra todas de saida. Dentro da onda roda ate CONCORRENCIA agentes em paralelo com escrita isolada.
+// Em falha normal de uma slice, espera irmas da mesma onda terminarem e pula ondas seguintes; em AmbienteError ou
+// cancelamento aborta imediatamente as irmas em voo.
 export async function construir(
   cwd: string, feature: string, plano: Tarefa[], emit: Emitir, cmds: string[], signal?: AbortSignal,
   msgFn: MensagemFn = mensagemReal, caixaDe?: (sliceIdx: number) => CaixaSlice, retomada?: { de: string; slices: number[] },
 ): Promise<{ escritos: string[]; rejeitados: string[]; resultados: Resultado[]; cancelado: boolean; ambiente?: AmbienteError }> {
+  const ondas = planejarOndas(plano);
   const base = path.resolve(cwd);
   const escritos: string[] = [];
   const rejeitados: string[] = [];
-  const resultados: Resultado[] = [];
+  const resultadosPorIdx = new Map<number, Resultado>();
   const emitMetrica = (m: EventoMetrica) => emit(m as unknown as Evento);
-  const pular = (de: number, motivo: string) => {
-    for (let i = de; i < plano.length; i++) emit({ t: "slice", idx: i + 1, total: plano.length, tarefa: plano[i].tarefa, status: "pulada", motivo });
+  const listarResultados = () => [...resultadosPorIdx.entries()].sort((a, b) => a[0] - b[0]).map(([, r]) => r);
+  const pularOndas = (deOnda: number, motivo: string) => {
+    const rest: number[] = [];
+    for (let o = deOnda; o < ondas.length; o++) rest.push(...ondas[o]);
+    rest.sort((a, b) => a - b);
+    for (const sliceIdx of rest) {
+      emit({ t: "slice", idx: sliceIdx, total: plano.length, tarefa: plano[sliceIdx - 1].tarefa, status: "pulada", motivo });
+    }
   };
   for (let idx = 0; idx < plano.length; idx++) {
     emit({ t: "slice", idx: idx + 1, total: plano.length, tarefa: plano[idx].tarefa, status: "fila" });
   }
-  for (let idx = 0; idx < plano.length; idx++) {
-    const t = plano[idx];
-    const sliceIdx = idx + 1;
-    const inicio = Date.now();
-    if (retomada?.slices.includes(sliceIdx)) {
-      const motivo = "retomada de " + retomada.de;
-      emit({ t: "slice", idx: sliceIdx, total: plano.length, tarefa: t.tarefa, status: "ok", escritos: [], comandos: [], motivo, ms: 0 });
-      resultados.push({
-        tarefa: t.tarefa, ok: true, escritos: [], comandos: [], motivo: "",
-        iteracoes: 0, passouDePrimeira: false, tocouNoTeste: 0, falhasAmbiente: 0, tokensIn: 0, tokensOut: 0,
-      });
-      emitMetrica({
-        t: "metrica", slice: sliceIdx, iteracoes: 0, passouDePrimeira: false, tocouNoTeste: 0, falhasAmbiente: 0,
-        tokensIn: 0, tokensOut: 0, custoUSD: 0, ms: 0,
-      });
-      continue;
-    }
-    emit({ t: "slice", idx: sliceIdx, total: plano.length, tarefa: t.tarefa, status: "rodando" });
-    let r;
-    try {
-      r = await agente(base, feature, t, emit, sliceIdx, cmds, msgFn, signal, caixaDe?.(sliceIdx));
-    } catch (e) {
-      if (e instanceof AmbienteError) {
-        const ms = Date.now() - inicio;
-        emit({ t: "slice", idx: sliceIdx, total: plano.length, tarefa: t.tarefa, status: "incompleta", motivo: "falha de ambiente: " + e.cmd, ms });
-        emitMetrica({
-          t: "metrica", slice: sliceIdx, iteracoes: 0, passouDePrimeira: false, tocouNoTeste: 0, falhasAmbiente: 1,
-          tokensIn: e.tokensIn, tokensOut: e.tokensOut, custoUSD: custoUSD(e.tokensIn, e.tokensOut), ms,
-        });
-        pular(idx + 1, "falha de ambiente");
-        return { escritos, rejeitados: [...rejeitados, `${t.tarefa} (falha de ambiente: ${e.cmd})`], resultados, cancelado: false, ambiente: e };
+  for (let o = 0; o < ondas.length; o++) {
+    const onda = ondas[o];
+    const paralela = onda.length > 1;
+    const reservasOnda = new Map<string, number>();
+    if (paralela) {
+      for (const sliceIdx of onda) {
+        for (const a of plano[sliceIdx - 1].arquivos_alvo) {
+          const k = chaveAlvo(a);
+          if (k) reservasOnda.set(k, sliceIdx);
+        }
       }
-      // ponytail: tokens da slice cancelada nao entram na metrica; cancelar e' raro
-      emit({ t: "slice", idx: sliceIdx, total: plano.length, tarefa: t.tarefa, status: "incompleta", motivo: "cancelado", ms: Date.now() - inicio });
-      pular(idx + 1, "run cancelada");
-      return { escritos, rejeitados, resultados, cancelado: true };
+      emit({ t: "log", texto: `ONDA ${o + 1}/${ondas.length}: S${onda.join(", S")} em paralelo` });
     }
-    escritos.push(...r.escritos);
-    if (!r.ok) rejeitados.push(`${t.tarefa} (${r.motivo})`);
-    const res: Resultado = {
-      tarefa: t.tarefa, ok: r.ok, escritos: r.escritos, comandos: r.comandos, motivo: r.motivo,
-      iteracoes: r.iteracoes, passouDePrimeira: r.passouDePrimeira, tocouNoTeste: r.tocouNoTeste, falhasAmbiente: r.falhasAmbiente,
-      tokensIn: r.tokensIn, tokensOut: r.tokensOut,
-    };
-    resultados.push(res);
-    const ms = Date.now() - inicio;
-    emit({
-      t: "slice", idx: sliceIdx, total: plano.length, tarefa: t.tarefa,
-      status: r.ok ? "ok" : "incompleta", escritos: r.escritos, comandos: r.comandos, motivo: r.motivo, ms,
-      semMudancas: r.semMudancas || undefined,
-    });
-    emitMetrica({
-      t: "metrica", slice: sliceIdx, iteracoes: res.iteracoes, passouDePrimeira: res.passouDePrimeira,
-      tocouNoTeste: res.tocouNoTeste, falhasAmbiente: res.falhasAmbiente, tokensIn: res.tokensIn, tokensOut: res.tokensOut,
-      custoUSD: custoUSD(res.tokensIn, res.tokensOut), ms,
-    });
-    if (!r.ok) { pular(idx + 1, `slice ${sliceIdx} falhou`); break; }
+    const ctrlOnda = new AbortController();
+    const propagarAbort = () => ctrlOnda.abort();
+    if (signal?.aborted) ctrlOnda.abort();
+    else signal?.addEventListener("abort", propagarAbort, { once: true });
+
+    let erroAmbiente: AmbienteError | undefined;
+    let canceladoOnda = false;
+    let falhouNormal: number | null = null;
+
+    try {
+      await mapearConcorrente(onda, CONCORRENCIA, async (sliceIdx) => {
+        const t = plano[sliceIdx - 1];
+        const inicio = Date.now();
+        if (retomada?.slices.includes(sliceIdx)) {
+          const motivo = "retomada de " + retomada.de;
+          emit({ t: "slice", idx: sliceIdx, total: plano.length, tarefa: t.tarefa, status: "ok", escritos: [], comandos: [], motivo, ms: 0 });
+          resultadosPorIdx.set(sliceIdx, {
+            tarefa: t.tarefa, ok: true, escritos: [], comandos: [], motivo: "",
+            iteracoes: 0, passouDePrimeira: false, tocouNoTeste: 0, falhasAmbiente: 0, tokensIn: 0, tokensOut: 0, tokensCache: 0,
+          });
+          emitMetrica({
+            t: "metrica", slice: sliceIdx, iteracoes: 0, passouDePrimeira: false, tocouNoTeste: 0, falhasAmbiente: 0,
+            tokensIn: 0, tokensOut: 0, tokensCache: 0, custoUSD: 0, ms: 0,
+          });
+          return;
+        }
+        if (ctrlOnda.signal.aborted) {
+          if (erroAmbiente) {
+            emit({ t: "slice", idx: sliceIdx, total: plano.length, tarefa: t.tarefa, status: "pulada", motivo: "falha de ambiente" });
+          } else {
+            canceladoOnda = true;
+            emit({ t: "slice", idx: sliceIdx, total: plano.length, tarefa: t.tarefa, status: "incompleta", motivo: "cancelado", ms: 0 });
+          }
+          return;
+        }
+        emit({ t: "slice", idx: sliceIdx, total: plano.length, tarefa: t.tarefa, status: "rodando" });
+        let r;
+        try {
+          r = await agente(
+            base, feature, t, emit, sliceIdx, cmds, msgFn, ctrlOnda.signal, caixaDe?.(sliceIdx),
+            paralela ? { paralela: true, reservasOnda } : undefined,
+          );
+        } catch (e) {
+          if (e instanceof AmbienteError) {
+            const ms = Date.now() - inicio;
+            if (!erroAmbiente) erroAmbiente = e;
+            ctrlOnda.abort();
+            emit({ t: "slice", idx: sliceIdx, total: plano.length, tarefa: t.tarefa, status: "incompleta", motivo: "falha de ambiente: " + e.cmd, ms });
+            emitMetrica({
+              t: "metrica", slice: sliceIdx, iteracoes: 0, passouDePrimeira: false, tocouNoTeste: 0, falhasAmbiente: 1,
+              tokensIn: e.tokensIn, tokensOut: e.tokensOut, tokensCache: e.tokensCache,
+              custoUSD: custoUSD(e.tokensIn, e.tokensOut, undefined, undefined, e.tokensCache), ms,
+            });
+            rejeitados.push(`${t.tarefa} (falha de ambiente: ${e.cmd})`);
+            return;
+          }
+          // ponytail: tokens da slice cancelada nao entram na metrica; cancelar e' raro
+          if (erroAmbiente && !signal?.aborted) {
+            emit({ t: "slice", idx: sliceIdx, total: plano.length, tarefa: t.tarefa, status: "pulada", motivo: "falha de ambiente" });
+          } else {
+            canceladoOnda = true;
+            emit({ t: "slice", idx: sliceIdx, total: plano.length, tarefa: t.tarefa, status: "incompleta", motivo: "cancelado", ms: Date.now() - inicio });
+          }
+          return;
+        }
+        escritos.push(...r.escritos);
+        if (!r.ok) {
+          rejeitados.push(`${t.tarefa} (${r.motivo})`);
+          if (falhouNormal === null || sliceIdx < falhouNormal) falhouNormal = sliceIdx;
+        }
+        const res: Resultado = {
+          tarefa: t.tarefa, ok: r.ok, escritos: r.escritos, comandos: r.comandos, motivo: r.motivo,
+          iteracoes: r.iteracoes, passouDePrimeira: r.passouDePrimeira, tocouNoTeste: r.tocouNoTeste, falhasAmbiente: r.falhasAmbiente,
+          tokensIn: r.tokensIn, tokensOut: r.tokensOut, tokensCache: r.tokensCache,
+        };
+        resultadosPorIdx.set(sliceIdx, res);
+        const ms = Date.now() - inicio;
+        emit({
+          t: "slice", idx: sliceIdx, total: plano.length, tarefa: t.tarefa,
+          status: r.ok ? "ok" : "incompleta", escritos: r.escritos, comandos: r.comandos, motivo: r.motivo, ms,
+          semMudancas: r.semMudancas || undefined,
+        });
+        emitMetrica({
+          t: "metrica", slice: sliceIdx, iteracoes: res.iteracoes, passouDePrimeira: res.passouDePrimeira,
+          tocouNoTeste: res.tocouNoTeste, falhasAmbiente: res.falhasAmbiente, tokensIn: res.tokensIn, tokensOut: res.tokensOut,
+          tokensCache: res.tokensCache, custoUSD: custoUSD(res.tokensIn, res.tokensOut, undefined, undefined, res.tokensCache), ms,
+        });
+      });
+    } finally {
+      signal?.removeEventListener("abort", propagarAbort);
+    }
+
+    if (signal?.aborted || (canceladoOnda && !erroAmbiente)) {
+      pularOndas(o + 1, "run cancelada");
+      return { escritos, rejeitados, resultados: listarResultados(), cancelado: true };
+    }
+    if (erroAmbiente) {
+      pularOndas(o + 1, "falha de ambiente");
+      return { escritos, rejeitados, resultados: listarResultados(), cancelado: false, ambiente: erroAmbiente };
+    }
+    if (falhouNormal !== null) {
+      pularOndas(o + 1, `slice ${falhouNormal} falhou`);
+      break;
+    }
   }
-  return { escritos, rejeitados, resultados, cancelado: false };
+  return { escritos, rejeitados, resultados: listarResultados(), cancelado: false };
 }
 
 // Gate deterministico: roda os comandos resolvidos por-projeto em serie contra o cwd; qualquer exit != 0

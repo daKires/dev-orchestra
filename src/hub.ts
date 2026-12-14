@@ -40,7 +40,7 @@ export function migrarDadosAntigos(antigo: string, novo: string): boolean {
 // (o mkdir de RUNS_DIR e a migracao das pastas antigas ficam no ui.ts: precisam rodar depois da
 // migracao e ANTES do primeiro uso da pasta de runs — o ui.ts e' o ponto de entrada do hub.)
 
-export type SlicePlano = { tarefa: string; arquivos_alvo: string[]; descricao: string };
+export type SlicePlano = { tarefa: string; arquivos_alvo: string[]; descricao: string; depende_de?: number[] };
 
 // Registro de um planejador: o worktree onde o OpenCode roda e a URL do chat.
 export type Planejador = {
@@ -60,7 +60,7 @@ export type Evento = { ts?: number } & (
   | { t: "gate"; cmd: string; status: "rodando" | "ok" | "falha"; tentativa?: number; saida?: string }
   | { t: "diff"; arquivo: string; patch: string }
   | { t: "painel"; status: string; branch: string; baseline?: string; base?: string; linhas: string[] }
-  | { t: "metrica"; slice: number; iteracoes: number; passouDePrimeira: boolean; tocouNoTeste: number; falhasAmbiente?: number; tokensIn: number; tokensOut: number; custoUSD: number; ms?: number }
+  | { t: "metrica"; slice: number; iteracoes: number; passouDePrimeira: boolean; tocouNoTeste: number; falhasAmbiente?: number; tokensIn: number; tokensOut: number; tokensCache?: number; custoUSD: number; ms?: number }
   | { t: "instrucao"; slice: number; texto: string; descartada?: boolean }
   | { t: "pausa"; slice: number; estado: "pausada" | "retomada"; motivo?: string }
   | { t: "log"; texto: string }
@@ -240,7 +240,7 @@ export function linhaDe(ev: Evento): string {
     }
     case "diff": return "";
     case "painel": return "";
-    case "metrica": return `[T${ev.slice}] metrica: ${ev.iteracoes} iter, ${ev.passouDePrimeira ? "1a" : "reparo"}, teste:${ev.tocouNoTeste}, amb:${ev.falhasAmbiente ?? 0}, ${ev.tokensIn}+${ev.tokensOut} tok, $ ${ev.custoUSD.toFixed(4)}`;
+    case "metrica": return `[T${ev.slice}] metrica: ${ev.iteracoes} iter, ${ev.passouDePrimeira ? "1a" : "reparo"}, teste:${ev.tocouNoTeste}, amb:${ev.falhasAmbiente ?? 0}, ${ev.tokensIn}+${ev.tokensOut} tok${ev.tokensCache ? ` (${ev.tokensCache} cache)` : ""}, $ ${ev.custoUSD.toFixed(4)}`;
     case "instrucao": return `[T${ev.slice}] instrucao: ${ev.texto}${ev.descartada ? " (descartada)" : ""}`;
     case "pausa": return `[T${ev.slice}] pausa ${ev.estado}${ev.motivo ? ": " + ev.motivo : ""}`;
     case "log": return ev.texto;
@@ -251,7 +251,7 @@ export function linhaDe(ev: Evento): string {
 export type Cliente = { res: ServerResponse; offsets: Map<string, number> };
 export const clientes = new Set<Cliente>();
 export const estado = new Map<string, Evento[]>();
-const vistos = new Map<string, string>(); // arquivo -> "size:mtime" (so rele o que mudou)
+const cursores = new Map<string, { offset: number; mtimeMs: number }>(); // arquivo -> offset ja lido (leitura incremental)
 export let planejadores: Planejador[] = [];         // ultima lista empurrada via SSE
 let planejadoresAssinatura = "";                    // muda -> avisa os clientes
 
@@ -288,7 +288,37 @@ function atualizarPlanejadores(): void {
   ganchosHub.aoMudarPlanejadores(lista); // F3/S2: identidade do planejador (uma vez) + F2.2: reabre as pontes
 }
 
-// Rele so os arquivos que mudaram e empurra novidades/drops. Chamada por fs.watch e por um intervalo
+// Le apenas os bytes novos de um JSONL a partir de `offset`, preservando linhas completas e aceitando
+// a ultima linha sem '\n' apenas quando ela ja e' JSON valido (linha truncada mid-write fica pra proxima).
+export function lerDeltaJsonl(arq: string, offset: number, tamanho: number): { evs: Evento[]; novoOffset: number; bytesLidos: number } {
+  const delta = tamanho - offset;
+  if (delta <= 0) return { evs: [], novoOffset: offset, bytesLidos: 0 };
+  const fd = fs.openSync(arq, "r");
+  let lidos = 0;
+  const buf = Buffer.allocUnsafe(delta);
+  try {
+    lidos = fs.readSync(fd, buf, 0, delta, offset);
+  } finally {
+    fs.closeSync(fd);
+  }
+  if (lidos <= 0) return { evs: [], novoOffset: offset, bytesLidos: 0 };
+  const fatia = buf.subarray(0, lidos);
+  if (fatia[lidos - 1] === 0x0a) {
+    return { evs: parse(fatia.toString("utf8")), novoOffset: offset + lidos, bytesLidos: lidos };
+  }
+  const ultNl = fatia.lastIndexOf(0x0a);
+  const completas = ultNl >= 0 ? parse(fatia.subarray(0, ultNl + 1).toString("utf8")) : [];
+  const cauda = fatia.subarray(ultNl + 1).toString("utf8").trim();
+  if (!cauda) return { evs: completas, novoOffset: offset + lidos, bytesLidos: lidos };
+  try {
+    completas.push(JSON.parse(cauda));
+    return { evs: completas, novoOffset: offset + lidos, bytesLidos: lidos };
+  } catch {
+    return { evs: completas, novoOffset: offset + (ultNl >= 0 ? ultNl + 1 : 0), bytesLidos: lidos };
+  }
+}
+
+// Rele so os bytes novos dos arquivos que mudaram e empurra novidades/drops. Chamada por fs.watch e por um intervalo
 // (o fs.watch no Windows coalesce/perde eventos — o intervalo e' a rede de seguranca).
 export function rescan(): void {
   atualizarPlanejadores();
@@ -299,17 +329,24 @@ export function rescan(): void {
   for (const run of estado.keys()) if (!presentes.has(run)) drops.push(run);
   for (const f of files) {
     const run = f.slice(0, -6);
+    const arq = path.join(RUNS_DIR, f);
     try {
-      const st = fs.statSync(path.join(RUNS_DIR, f));
-      const marca = st.size + ":" + st.mtimeMs;
-      if (vistos.get(f) === marca) continue;
-      vistos.set(f, marca);
-      const evs = parse(fs.readFileSync(path.join(RUNS_DIR, f), "utf8"));
-      if (evs.length < (estado.get(run)?.length ?? 0)) drops.push(run); // arquivo reescrito: reenvia do zero
-      estado.set(run, evs);
+      const st = fs.statSync(arq);
+      const cur = cursores.get(f);
+      if (cur && cur.offset === st.size && cur.mtimeMs === st.mtimeMs) continue;
+      if (cur && st.size > cur.offset && estado.has(run)) {
+        const { evs, novoOffset } = lerDeltaJsonl(arq, cur.offset, st.size);
+        cursores.set(f, { offset: novoOffset, mtimeMs: st.mtimeMs });
+        if (evs.length) estado.get(run)!.push(...evs);
+      } else {
+        const { evs, novoOffset } = lerDeltaJsonl(arq, 0, st.size);
+        cursores.set(f, { offset: novoOffset, mtimeMs: st.mtimeMs });
+        if (estado.has(run)) drops.push(run); // arquivo truncado/reescrito: reenvia do zero
+        estado.set(run, evs);
+      }
     } catch {}
   }
-  for (const run of drops) if (!presentes.has(run)) { estado.delete(run); vistos.delete(run + ".jsonl"); }
+  for (const run of drops) if (!presentes.has(run)) { estado.delete(run); cursores.delete(run + ".jsonl"); }
   for (const c of clientes) {
     for (const run of drops) { sse(c, { swarm: run, drop: true }); c.offsets.delete(run); }
     enviar(c);

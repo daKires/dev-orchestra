@@ -9,10 +9,32 @@ interface Run {
   linhas: string[];
   /** Resolvers das chamadas a `esperar` que ainda aguardam. */
   pendentes: Array<(r: { fim: string }) => void>;
+  /** Slices atualmente pausadas (evita reler o JSONL do disco em cada status_orchestra). */
+  pausadas: Set<number>;
 }
 
 const runs = new Map<string, Run>();
 let ativa: string | null = null;
+
+function localizarRun(runId: string): Run | undefined {
+  const direta = runs.get(runId);
+  if (direta) return direta;
+  if (runId.length < 8) return undefined;
+  const ids = [...runs.keys()].filter((k) => k.startsWith(runId));
+  return ids.length === 1 ? runs.get(ids[0]) : undefined;
+}
+
+export function atualizarPausa(runId: string, slice: number, estado: "pausada" | "retomada"): void {
+  const run = localizarRun(runId);
+  if (!run) return;
+  if (estado === "pausada") run.pausadas.add(slice);
+  else run.pausadas.delete(slice);
+}
+
+export function estaRunPausada(runId: string): boolean {
+  const run = localizarRun(runId);
+  return !!run && run.pausadas.size > 0;
+}
 
 /**
  * Dispara `fn` em background e devolve o runId na hora.
@@ -27,7 +49,7 @@ export function iniciar(
   }
 
   const runId = randomUUID();
-  const run: Run = { linhas: [], pendentes: [] };
+  const run: Run = { linhas: [], pendentes: [], pausadas: new Set() };
   runs.set(runId, run);
   ativa = runId;
 
@@ -59,8 +81,7 @@ export function esperar(
   ms: number,
 ): Promise<{ fim: string } | { rodando: string[] }> {
   // Aceita o prefixo curto (>= 8 chars) do id, se ele for unico.
-  const ids = runId.length >= 8 ? [...runs.keys()].filter((k) => k.startsWith(runId)) : [];
-  const run = runs.get(runId) ?? (ids.length === 1 ? runs.get(ids[0]) : undefined);
+  const run = localizarRun(runId);
   if (!run) {
     return Promise.reject(new Error(`run ${runId} nao existe`));
   }

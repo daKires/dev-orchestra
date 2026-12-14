@@ -5,19 +5,19 @@ import assert from "node:assert";
 import os from "node:os";
 import path from "node:path";
 import { promises as fsp } from "node:fs";
-import { appendFileSync, writeFileSync, existsSync, unlinkSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, unlinkSync } from "node:fs";
 import { spawn } from "node:child_process";
 import {
   baseline, construir, commit, slug, destrutivo, agente, gate,
-  resolverComandos, custoUSD, ehTeste, ehFalhaAmbiente, preflight, textoPreflight, recusaComando, escritaProibida, exesDe, AmbienteError,
+  resolverComandos, custoUSD, ehTeste, ehFalhaAmbiente, preflight, preflightCacheado, validarPlano, textoPreflight, recusaComando, escritaProibida, exesDe, AmbienteError,
   acharRunMorta, marcarInterrompida,
   PAUSA_MAX_MS,
   type Tarefa, type Override, type CaixaSlice,
 } from "./swarm.js";
 import { iniciarUI, emitir as emitirUI, linhaDe, lerRuns, runAtual, arquivoCancel, RUNS_DIR, comoAbrirDashboard, type Evento } from "./ui.js";
 import { resolverIdRun } from "./hub.js";
-import { tomarInstrucoes, pausada, esperarRetomada, retomarSlice, estaPausada } from "./instrucoes.js";
-import { iniciar, esperar } from "./runs.js";
+import { tomarInstrucoes, pausada, esperarRetomada, retomarSlice } from "./instrucoes.js";
+import { iniciar, esperar, atualizarPausa, estaRunPausada } from "./runs.js";
 import { sessaoAtual, runMaisRecenteDaSessao, type RunDaSessao } from "./sessao.js";
 import { escolherProvedor, comTentativas, CanceladoError, retentavel, erroHttp } from "./deepseek.js";
 import { paraOpenAI, novoEstado, consumirSSE, finalizar } from "./openai.js";
@@ -27,7 +27,9 @@ const SEP = "+" + "-".repeat(WIDTH - 2) + "+";
 
 // Arquivo de log ao vivo (retrocompat; o dashboard web e' a UI principal agora). orchestra define DEV_ORCHESTRA_LOG.
 const LOG_FILE = process.env.DEV_ORCHESTRA_LOG || path.join(os.tmpdir(), "dev-orchestra-run.log");
-function toFile(s: string) { try { appendFileSync(LOG_FILE, s); } catch {} }
+let filaLog: Promise<void> = Promise.resolve();
+function toFile(s: string) { filaLog = filaLog.then(() => fsp.appendFile(LOG_FILE, s)).catch(() => {}); }
+function limparLog() { filaLog = filaLog.then(() => fsp.writeFile(LOG_FILE, "")).catch(() => {}); }
 
 // Porta do dashboard (mesma regra do ui.ts): DEV_ORCHESTRA_UI_PORT ou 4123.
 const PORTA_DASH = Number(process.env.DEV_ORCHESTRA_UI_PORT || "4123");
@@ -111,13 +113,14 @@ function frame(opts: { titulo: string; cwd: string; linhas: string[]; status: st
 // Todo evento vai pro dashboard web (SSE) E deriva uma linha pro stderr/arquivo (retrocompat). Nunca lanca.
 // Allowlist/gate vem do package.json do ALVO (override do planner vence; fallback pro env legado).
 async function rodar(cwd: string, feature: string, plano: Tarefa[], override?: Override, onLinha?: (l: string) => void, mcpRunId?: string): Promise<string> {
-  try { writeFileSync(LOG_FILE, ""); } catch {} // trunca: cada run comeca limpa
+  limparLog(); // trunca: cada run comeca limpa
   const vivo: string[] = [];
   const header = ["", SEP, row("DEV ORCHESTRA // " + feature), row("CWD: " + cwd), SEP].join("\n") + "\n";
   process.stderr.write(header);
   toFile(header);
   const emit = (ev: Evento) => {
     emitirUI(ev);
+    if (ev.t === "pausa" && mcpRunId) atualizarPausa(mcpRunId, ev.slice, ev.estado);
     const l = linhaDe(ev);
     if (l) {
       vivo.push(l);
@@ -141,10 +144,12 @@ async function rodar(cwd: string, feature: string, plano: Tarefa[], override?: O
     emit({ t: "fase", nome: "comandos", info: origem + (cmds.length ? " (" + cmds.length + " cmd)" : " (sem comandos)") });
     // PREFLIGHT (antes de baseline/agentes, custo $0): roda allowlist + gate pelo MESMO shell dos agentes.
     // Ambiente quebrado ou comando recusado (exec, migrate...) = ENV-FAILED sem tocar no repo.
-    emit({ t: "fase", nome: "preflight", info: "rodando " + new Set([...cmds, ...gateCmds]).size + " cmd na baseline..." });
-    const pf = await preflight(cwd, cmds, gateCmds, scripts, signal);
+    const qtdPf = new Set([...cmds, ...gateCmds]).size;
+    emit({ t: "fase", nome: "preflight", info: "rodando " + qtdPf + " cmd na baseline..." });
+    const pf = await preflightCacheado(cwd, cmds, gateCmds, scripts, signal);
+    if (pf.cacheHit) emit({ t: "fase", nome: "preflight", info: qtdPf + " cmd (cache)" });
     const pfTexto = textoPreflight(pf.itens);
-    if (pfTexto) emit({ t: "log", texto: "PREFLIGHT\n" + pfTexto });
+    if (pfTexto) emit({ t: "log", texto: (pf.cacheHit ? "PREFLIGHT (cache)\n" : "PREFLIGHT\n") + pfTexto });
     if (!pf.ok) {
       const ruins = pf.itens.filter((i) => i.classe === "ambiente" || i.classe === "recusado");
       const linhas = ruins.map((i) => (i.classe === "ambiente" ? "AMBIENTE: " : "RECUSADO: ") + i.cmd);
@@ -319,7 +324,7 @@ if (process.argv.includes("--selftest")) {
   assert.strictEqual(escolherProvedor("dk", undefined).useAuthToken, false); // so' nativa
   assert.strictEqual(escolherProvedor(undefined, "or").useAuthToken, true); // so' OpenRouter
   assert.strictEqual(escolherProvedor(undefined, "or").baseURL, "https://openrouter.ai/api");
-  assert.strictEqual(escolherProvedor(undefined, "or").model, "deepseek/deepseek-v4.1-flash");
+  assert.strictEqual(escolherProvedor(undefined, "or").model, "deepseek/deepseek-v4.1-flash-1214");
   assert.strictEqual(escolherProvedor("dk", "or").useAuthToken, false); // as duas: nativa vence
   assert.strictEqual(escolherProvedor(undefined, undefined).useAuthToken, false); // nenhuma: cai no erro de obter()
   // OpenCode Go: vence as outras chaves e usa o formato OpenAI com DeepSeek V4.1 Flash
@@ -607,8 +612,8 @@ server.registerTool(
     title: "Executar Orchestra (swarm)",
     description:
       "Implementa uma feature num diretorio via swarm DeepSeek (ASSINCRONA). O planejador monta SLICES e passa o plano; " +
-      "cada slice roda em serie como um agente DeepSeek (le/edita arquivos e roda comandos de verificacao " +
-      "permitidos), depois um GATE deterministico (typecheck/testes) e so entao commit local. Se o gate falhar a run " +
+      "slices independentes com arquivos_alvo nao-vazios e disjuntos rodam em ondas paralelas (respeitando depende_de), " +
+      "depois um GATE deterministico (typecheck/testes) em serie e so entao commit local. Se o gate falhar a run " +
       "volta GATE-FAILED com a saida pro planejador decidir. " +
       "A allowlist e o gate sao resolvidos do package.json do alvo (override opcional em cada um). " +
       "Esta tool dispara a run em background e volta NA HORA com o runId; acompanhe com status_orchestra. " +
@@ -620,11 +625,12 @@ server.registerTool(
         .array(
           z.object({
             tarefa: z.string().describe("Titulo curto da slice"),
-            arquivos_alvo: z.array(z.string()).describe("Arquivos que a slice deve tocar (relativos); pode ser vazio"),
+            arquivos_alvo: z.array(z.string()).describe("Arquivos que a slice deve tocar (relativos); alvos disjuntos rodam em paralelo; [] roda em serie"),
             descricao: z.string().describe("O que fazer nessa slice"),
+            depende_de: z.array(z.number().int().min(1)).optional().describe("Indices 1-based das slices das quais esta depende (opcional)"),
           }),
         )
-        .describe("Plano do Claude: slices de alto nivel (um agente por slice, pode tocar varios arquivos)"),
+        .describe("Plano do planejador: slices de alto nivel (um agente por slice, pode tocar varios arquivos)"),
       override: z
         .object({
           cmds: z.array(z.string()).optional().describe("Allowlist explicita de comandos permitidos (vence o package.json)"),
@@ -636,6 +642,7 @@ server.registerTool(
   },
   async ({ cwd, feature, plano, override }) => {
     try {
+      validarPlano(plano as Tarefa[]);
       const runId = iniciar((progresso, mcpRunId) => rodar(cwd, feature, plano as Tarefa[], override as Override | undefined, progresso, mcpRunId));
       abrirDashboard(URL_DASH);
       return {
@@ -674,9 +681,12 @@ server.registerTool(
     try {
       // ponytail: sincrono; se o cliente do OpenCode cortar chamada longa, vira assincrono como a run
       const { cmds, gate: g, scripts } = await resolverComandos(cwd, override as Override | undefined);
-      const pf = await preflight(cwd, cmds, g, scripts);
+      const pf = await preflightCacheado(cwd, cmds, g, scripts);
       const txt = textoPreflight(pf.itens) || "(nenhum comando resolvido)";
-      return { content: [{ type: "text", text: (pf.ok ? "PREFLIGHT OK\n" : "PREFLIGHT FALHOU (a run abortaria em ENV-FAILED)\n") + txt }] };
+      const cab = pf.ok
+        ? (pf.cacheHit ? "PREFLIGHT OK (cache)\n" : "PREFLIGHT OK\n")
+        : "PREFLIGHT FALHOU (a run abortaria em ENV-FAILED)\n";
+      return { content: [{ type: "text", text: cab + txt }] };
     } catch (e: any) {
       return { content: [{ type: "text", text: "ERRO: " + (e?.message ?? e) }], isError: true };
     }
@@ -700,13 +710,8 @@ server.registerTool(
       const r = await esperar(runId, 20000);
       if ("fim" in r) return { content: [{ type: "text", text: r.fim }] };
       const linhas = r.rodando.length ? r.rodando.join("\n") : "(sem saida ainda)";
-      // G3/S2: se a run corrente esta pausada (ultimo evento de pausa), o prefixo vira PAUSADA.
-      const evs: Evento[] = (() => {
-        try {
-          return readFileSync(path.join(RUNS_DIR, runAtual() + ".jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
-        } catch { return []; }
-      })();
-      const prefixo = estaPausada(evs) ? "PAUSADA" : "RODANDO";
+      // G3/S2: estado de pausa em memoria (runs.ts) evita reler/fazer parse do JSONL a cada poll.
+      const prefixo = estaRunPausada(runId) ? "PAUSADA" : "RODANDO";
       return {
         content: [{
           type: "text",
