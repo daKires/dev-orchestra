@@ -36,14 +36,21 @@ export function paraOpenAI(system: string, messages: Msg[], tools: Ferramenta[])
 // Volta: acumula os chunks do stream (tool_calls chegam fatiados por index) e fecha em blocos Anthropic.
 export type EstadoStream = {
   texto: string; raciocinio: string; calls: { id: string; name: string; args: string }[];
-  fim: string; usage?: { in: number; out: number };
+  fim: string; usage?: { in: number; out: number; cache?: number };
 };
 export const novoEstado = (): EstadoStream => ({ texto: "", raciocinio: "", calls: [], fim: "" });
 
 // Soma um chunk ao estado; devolve quantos caracteres chegaram (pro progresso ~tokens).
 export function acumular(e: EstadoStream, chunk: any): number {
   if (chunk?.error) throw new Error(String(chunk.error.message ?? JSON.stringify(chunk.error)));
-  if (chunk?.usage) e.usage = { in: Number(chunk.usage.prompt_tokens ?? 0), out: Number(chunk.usage.completion_tokens ?? 0) };
+  if (chunk?.usage) {
+    const cached = chunk.usage.prompt_tokens_details?.cached_tokens;
+    e.usage = {
+      in: Number(chunk.usage.prompt_tokens ?? 0),
+      out: Number(chunk.usage.completion_tokens ?? 0),
+      ...(cached !== undefined ? { cache: Number(cached) } : {}),
+    };
+  }
   let n = 0;
   for (const c of chunk?.choices ?? []) {
     const d = c.delta ?? {};

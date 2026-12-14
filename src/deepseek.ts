@@ -23,7 +23,7 @@ export function escolherProvedor(deepseekKey?: string, openrouterKey?: string, g
     id: viaOpenRouter ? "openrouter" : "deepseek",
     kind: "anthropic",
     baseURL: viaOpenRouter ? "https://openrouter.ai/api" : "https://api.deepseek.com/anthropic",
-    model: viaOpenRouter ? "deepseek/deepseek-v4.1-flash" : "deepseek-flash",
+    model: viaOpenRouter ? "deepseek/deepseek-v4.1-flash-1214" : "deepseek-flash",
     useAuthToken: viaOpenRouter,
   };
 }
@@ -44,11 +44,20 @@ const TIMEOUT = Number(process.env.DEV_ORCHESTRA_TIMEOUT_MS || String(30 * 60 * 
 const OCIOSO_MS = Number(process.env.DEV_ORCHESTRA_OCIOSO_MS || "60000");
 const TENTATIVAS = Number(process.env.DEV_ORCHESTRA_TENTATIVAS || "3");
 
+// Esforco de raciocinio (OpenAI/Go): DeepSeek V4.1 roda em "max" por padrao (trade-off por acerto de 1a);
+// sobrescrevivel por DEV_ORCHESTRA_REASONING_EFFORT (low|high|max; off/none desliga).
+export function resolverReasoningEffort(modelo: string, envVal?: string): string | undefined {
+  const v = envVal?.trim().toLowerCase();
+  if (v === "off" || v === "none") return undefined;
+  if (v) return v;
+  return /^deepseek-v4\.1/i.test(modelo) ? "max" : undefined;
+}
+
 export type Ferramenta = { name: string; description: string; input_schema: Record<string, unknown> };
 export type Msg = { role: "user" | "assistant"; content: unknown };
 // blocos sao os content blocks do SDK ({type:"text",text} | {type:"tool_use",id,name,input});
 // devolvidos crus pra poderem ser relidos E reecoados como content de mensagem assistant.
-export type Resposta = { blocos: any[]; stop: string; usage?: { in: number; out: number } };
+export type Resposta = { blocos: any[]; stop: string; usage?: { in: number; out: number; cache?: number } };
 export type OpcoesMsg = {
   signal?: AbortSignal;                              // cancelamento da run (chat ou UI)
   onProgresso?: (tokens: number) => void;            // ~tokens gerados ate agora (throttled)
@@ -147,9 +156,11 @@ export const mensagem: MensagemFn = async (system, messages, tools, opts = {}) =
     });
     return await s.finalMessage();
   }, { signal: opts.signal, onTentativa: opts.onTentativa });
+  const cache = Number((resp.usage as any)?.cache_read_input_tokens ?? 0);
   const usage = {
-    in: Number(resp.usage?.input_tokens ?? 0),
+    in: Number(resp.usage?.input_tokens ?? 0) + cache,
     out: Number(resp.usage?.output_tokens ?? 0),
+    ...(cache > 0 ? { cache } : {}),
   };
   return { blocos: resp.content as any[], stop: String(resp.stop_reason ?? ""), usage };
 };
@@ -169,6 +180,7 @@ const sessoes = new WeakMap<object, string>();
 async function mensagemOpenAI(system: string, messages: Msg[], tools: Ferramenta[], opts: OpcoesMsg): Promise<Resposta> {
   if (!sessoes.has(messages)) sessoes.set(messages, randomUUID());
   const corpo = paraOpenAI(system, messages, tools);
+  const reasoningEffort = resolverReasoningEffort(MODEL, process.env.DEV_ORCHESTRA_REASONING_EFFORT);
   return comTentativas(async (sinal, vivo) => {
     const resp = await fetch(BASE_URL + "/chat/completions", {
       method: "POST",
@@ -181,6 +193,7 @@ async function mensagemOpenAI(system: string, messages: Msg[], tools: Ferramenta
       },
       body: JSON.stringify({
         model: MODEL, max_tokens: MAX_TOKENS, stream: true, stream_options: { include_usage: true },
+        ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
         messages: corpo.messages, ...(corpo.tools.length ? { tools: corpo.tools } : {}),
       }),
     });

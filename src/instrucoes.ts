@@ -31,20 +31,36 @@ export function tomarInstrucoes(dir: string, id: string, slice: number): string[
   return minhas;
 }
 
+function lerPausadas(arq: string): Set<number> {
+  const out = new Set<number>();
+  if (!existsSync(arq)) return out;
+  for (const tok of readFileSync(arq, "utf8").split(/\s+/)) {
+    const n = Number(tok);
+    if (Number.isInteger(n) && n >= 1) out.add(n);
+  }
+  return out;
+}
+
 export function pausarSlice(dir: string, id: string, slice: number): void {
-  writeFileSync(arquivoPausa(dir, id), String(slice));
+  const arq = arquivoPausa(dir, id);
+  const s = lerPausadas(arq);
+  s.add(slice);
+  writeFileSync(arq, [...s].sort((a, b) => a - b).join("\n"));
 }
 
 export function retomarSlice(dir: string, id: string, slice: number, texto?: string): void {
   const arq = arquivoPausa(dir, id);
-  if (existsSync(arq)) rmSync(arq, { force: true });
+  if (existsSync(arq)) {
+    const s = lerPausadas(arq);
+    s.delete(slice);
+    if (s.size === 0) rmSync(arq, { force: true });
+    else writeFileSync(arq, [...s].sort((a, b) => a - b).join("\n"));
+  }
   if (texto?.trim()) gravarInstrucao(dir, id, slice, texto);
 }
 
 export function pausada(dir: string, id: string, slice: number): boolean {
-  const arq = arquivoPausa(dir, id);
-  if (!existsSync(arq)) return false;
-  return Number(readFileSync(arq, "utf8")) === slice;
+  return lerPausadas(arquivoPausa(dir, id)).has(slice);
 }
 
 export function validarAcaoSlice(evs: any[] | null, slice: number, cancelado: boolean): ErroAcao | null {
@@ -83,7 +99,12 @@ export async function esperarRetomada(o: OpcoesEspera): Promise<"retomada" | "te
 }
 
 export function estaPausada(evs: any[]): boolean {
-  let estado: string | undefined;
-  for (const e of evs) if (e.t === "pausa") estado = e.estado;
-  return estado === "pausada";
+  const pausadas = new Set<number>();
+  for (const e of evs) {
+    if (e.t !== "pausa") continue;
+    const idx = Number.isInteger(e.slice) ? e.slice : 0;
+    if (e.estado === "pausada") pausadas.add(idx);
+    else pausadas.delete(idx);
+  }
+  return pausadas.size > 0;
 }

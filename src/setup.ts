@@ -32,7 +32,7 @@ export const PROVEDORES: Record<ProvedorId, Provedor> = {
   openrouter: {
     nome: "OpenRouter",
     env: "OPENROUTER_API_KEY",
-    modelos: ["deepseek/deepseek-v4.1-flash"],
+    modelos: ["deepseek/deepseek-v4.1-flash-1214", "deepseek/deepseek-v4.1-flash"],
   },
 };
 
